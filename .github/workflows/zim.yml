@@ -1,6 +1,7 @@
-# O ZIM diário da WalkScape Wiki, inteiro no GitHub Actions (sem servidor): todo dia às 04:23 UTC (ou à mão, em
-# Actions > "ZIM da wiki" > Run workflow), o mwoffliner baixa a wiki, mobile/patch_zim.py aplica o layout para celular e
-# a release v<AAAA-MM-DD> recebe o arquivo (criada, ou com o arquivo trocado se já existir).
+# O ZIM diário da WalkScape Wiki, inteiro no GitHub Actions (sem servidor): todo dia às 04:23 UTC, com uma segunda
+# chance às 16:47 UTC (ou à mão, em Actions > "ZIM da wiki" > Run workflow), o mwoffliner baixa a wiki,
+# mobile/patch_zim.py aplica o layout para celular e a release v<AAAA-MM-DD> recebe o arquivo (criada, ou com o arquivo
+# trocado se já existir). Um agendamento que encontra o ZIM do dia já publicado não refaz nada (job "hoje").
 #
 # O mwoffliner exige um e-mail de contato (vai no User-Agent dos pedidos à wiki): a variável ADMIN_EMAIL do repositório
 # (Settings > Secrets and variables > Actions > Variables).
@@ -11,6 +12,9 @@ on:
     # fora da hora cheia: em 27/11/2026 o "0 3 * * *" não rodou (o GitHub atrasa ou descarta agendamentos na hora
     # cheia); e depois das ~03:35 UTC, quando o job antigo de fora do GitHub publica a release do dia, que esta troca
     - cron: "23 4 * * *"
+    # a segunda chance (05/12/2026): o GitHub também descarta agendamentos de vez (em 02/12 nenhum rodou, e o ZIM do dia
+    # só existiu porque o servidor antigo, já desligado, publicava o dele). Se o das 04:23 já publicou, esta não faz nada
+    - cron: "47 16 * * *"
   workflow_dispatch:
     inputs:
       articles:
@@ -26,7 +30,34 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # a data do ZIM, e se um agendamento ainda precisa gerá-lo: com o ZIM do dia já na release (de outro agendamento do
+  # mesmo dia), não. À mão (Run workflow) sempre gera. Os dois agendamentos não rodam juntos (concurrency "zim"): o
+  # segundo espera o primeiro terminar e então encontra o arquivo
+  hoje:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      day: ${{ steps.check.outputs.day }}
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - id: check
+        run: |
+          day=$(date -u +%F)
+          echo "day=$day" >> "$GITHUB_OUTPUT"
+          published=$(gh release view "v$day" -R "$GITHUB_REPOSITORY" --json assets \
+            --jq '[.assets[] | select((.name | endswith(".zim")) and .state == "uploaded")] | length > 0' 2>/dev/null || echo false)
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$published" = true ]; then
+            echo "o ZIM de $day já está na release v$day: nada a fazer"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: hoje
+    if: needs.hoje.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 300
     env:
@@ -34,13 +65,13 @@ jobs:
       ADMIN_EMAIL: ${{ vars.ADMIN_EMAIL }}
       ARTICLES: ${{ inputs.articles }}
       MWOFFLINER: ghcr.io/openzim/mwoffliner:1.17.5
+      DAY: ${{ needs.hoje.outputs.day }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Data e e-mail de contato
+      - name: E-mail de contato
         run: |
           test -n "$ADMIN_EMAIL" || { echo "::error::defina a variável ADMIN_EMAIL do repositório"; exit 1; }
-          echo "DAY=$(date -u +%F)" >> "$GITHUB_ENV"
 
       - name: Baixar a wiki (mwoffliner)
         run: |
